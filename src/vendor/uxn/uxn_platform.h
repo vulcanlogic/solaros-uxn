@@ -67,3 +67,12 @@ void uxn_platform_screen_present(const Uint8 *pixels, unsigned width, unsigned h
 
 /* Pointer, in Varvara screen coordinates; returns 0 when absent. */
 int uxn_platform_read_pointer(int *x, int *y, unsigned *buttons);
+
+/* Audio device channel guard. The module's synth render callback runs
+ * under the host mutex on the audio worker; the VM thread takes the same
+ * mutex around channel mutations and reads. Returns 1 when the guard was
+ * taken; 0 when audio output is closed and unlocked access is safe. Pair
+ * every 1 with uxn_platform_audio_unlock. Never call other platform
+ * functions while the guard is held. */
+int uxn_platform_audio_lock(void);
+void uxn_platform_audio_unlock(void);

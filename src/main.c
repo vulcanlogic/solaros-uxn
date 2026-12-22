@@ -524,6 +524,69 @@ uxn_platform_read_pointer(int *x, int *y, unsigned *buttons)
 }
 
 /*
+@| Audio output ------------------------------------------------------ */
+
+/* Varvara Audio voices render through the foreground synth: a host-mutex
+ * guarded pull callback on the audio worker. The session opens lazily on
+ * the first pitch write, since one renderer owns the shared synth output
+ * at a time and most ROMs never touch audio. Voices still start without a
+ * session; they only stay silent, as on emulators without audio. */
+
+static int audio_mixer_live;
+#ifndef UXN_CLI_MODE
+static bool audio_active, audio_unavailable;
+
+static void
+audio_render_cb(int16_t *samples, size_t frames, uint32_t sample_rate, void *user)
+{
+	(void)user;
+	uxn_audio_render((Sint16 *)samples, (unsigned)frames, sample_rate);
+}
+
+static void
+audio_open(void)
+{
+	uint32_t rate = 0;
+	uint8_t channels = 0;
+	if(audio_active || audio_unavailable) return;
+	/* Probe the default output's rate, as the c64 module does. */
+	if(foreground->audio_open(&rate, &channels) != SOLAR_OS_NATIVE_OK ||
+		rate < 8000U || rate > 96000U || !channels || channels > 2U) {
+		audio_unavailable = true;
+		return;
+	}
+	foreground->audio_close();
+	if(foreground->synth_open(audio_render_cb, NULL,
+		SOLAR_OS_SYNTH_BLOCK_FRAMES_DEFAULT, rate) != SOLAR_OS_NATIVE_OK) {
+		audio_unavailable = true;
+		return;
+	}
+	audio_active = true;
+	audio_mixer_live = 1;
+}
+
+static void
+audio_release(void)
+{
+	if(audio_active) foreground->synth_close(); /* joins callbacks */
+	audio_active = false;
+	audio_mixer_live = 0;
+}
+#endif
+
+int
+uxn_platform_audio_lock(void)
+{
+	return audio_mixer_live && foreground->synth_lock && foreground->synth_lock();
+}
+
+void
+uxn_platform_audio_unlock(void)
+{
+	if(foreground->synth_unlock) foreground->synth_unlock();
+}
+
+/*
 @| Input / frame loop ------------------------------------------------ */
 
 /* Varvara Controller modifier bits (Ctrl/Alt/Shift/Home share the A, B,
@@ -656,6 +719,9 @@ check_session(void)
 		gamepad_buttons = 0;
 		dev[0x82] = 0;
 		dev[0x96] = 0;
+#ifndef UXN_CLI_MODE
+		audio_release(); /* joins callbacks before the blocking suspend */
+#endif
 		if(foreground->suspend() != SOLAR_OS_NATIVE_OK) {
 			dev[0x0f] = 0x81;
 			return 0;
@@ -689,8 +755,10 @@ main(int argc, char **argv)
 		return 1;
 	fs_service = solar_os_native_fs_get(host->get_service,
 		SOLAR_OS_NATIVE_THROUGH(solar_os_native_fs_api_v1_t, truncate));
+	/* Validated through the synth methods: the Audio device needs them,
+	 * and their absence means an incompatible firmware. */
 	foreground = solar_os_native_foreground_get(host->get_service,
-		SOLAR_OS_NATIVE_THROUGH(solar_os_native_foreground_api_v1_t, console_gfx_release));
+		SOLAR_OS_NATIVE_THROUGH(solar_os_native_foreground_api_v1_t, synth_close));
 	memory_service = solar_os_native_memory_get(host->get_service,
 		SOLAR_OS_NATIVE_THROUGH(solar_os_native_memory_api_v1_t, realloc_class));
 	if(!fs_service || !memory_service || !foreground) {
@@ -744,6 +812,11 @@ main(int argc, char **argv)
 		while(!dev[0x0f] && check_session()) {
 			const uint64_t now = foreground->time_us();
 			drain_input();
+#ifndef UXN_CLI_MODE
+			if(uxn_audio_used() && !audio_active && !audio_unavailable)
+				audio_open();
+#endif
+			uxn_cli_audio();
 			{
 				int px, py;
 				unsigned buttons;
@@ -761,6 +834,9 @@ main(int argc, char **argv)
 		}
 	}
 	out_flush();
+#ifndef UXN_CLI_MODE
+	audio_release();
+#endif
 	screen_release();
 	system_release_banks();
 	{

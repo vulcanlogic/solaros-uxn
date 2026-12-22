@@ -48,6 +48,8 @@ Both runners implement independent Varvara File devices at ports 0xa0 and 0xb0. 
 
 Session switching retains the guest's Uxn RAM, devices, and stacks. Display and input are released while suspended and reclaimed on resume. The VM uses one 64 KiB base bank. Extra banks live in PSRAM and are allocated as the ROM loads or writes to them, up to 16 banks total.
 
-The emulated devices are System, Console, File, Datetime, Screen, Controller, and Mouse. Audio and Battery are unavailable.
+The emulated devices are System, Console, File, Datetime, Screen, Controller, Mouse, and Audio. Battery is unavailable.
+
+The Audio device drives the four Varvara voices through the foreground synth service. The synth session opens on the first pitch write and closes on suspend or exit, so ROMs that never touch audio hold no audio output. A voice plays unsigned 8-bit mono samples from the base RAM bank. Pitch 60 plays one sample byte per output frame, and each semitone scales the rate by 2^(1/12); the sample rate follows the device's default output. The sample loops until the ADSR envelope finishes, or plays once with the 0x80 pitch bit. The console runner never opens a synth session, so audio writes stay silent there.
 
 See the [module build instructions](../README.md#build) and the [SolarOS foreground app contract](https://github.com/nilseuropa/solar_os/blob/main/doc/manual/native-app.md).

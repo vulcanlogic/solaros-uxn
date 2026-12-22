@@ -248,6 +248,21 @@ uxn_platform_read_pointer(int *x, int *y, unsigned *buttons)
 }
 
 /*
+@| Audio guard ------------------------------------------------------- */
+
+/* The host test is single-threaded; the guard is a no-op. */
+int
+uxn_platform_audio_lock(void)
+{
+	return 0;
+}
+
+void
+uxn_platform_audio_unlock(void)
+{
+}
+
+/*
 @| Test fixture ------------------------------------------------------ */
 
 static const Uint8 console_rom[] = {
@@ -457,6 +472,119 @@ main(void)
 	assert(screen_capture[31] == 0 && screen_capture[32] == 1 && screen_capture[33] == 2);
 	screen_deo_pixel();
 	assert(!screen_reqdraw);
+
+	/* Audio device: envelope, looping, one-shot, volume, vectors. The
+	 * rate 15360 makes a nibble-n envelope stage span 1024n frames, so
+	 * every ramp below divides exactly. */
+	{
+		UxnAudio *v = &audio_voices[0];
+		const unsigned rate = 15360;
+		Sint16 block[4096 * 2];
+		memset(ram, 0, sizeof(ram));
+		memset(dev, 0, sizeof(dev));
+		for(unsigned i = 0; i < 16; i++) ram[0x300 + i] = i < 8 ? 0xff : 0x00;
+
+		/* Looping note without envelope: full gain, one byte per frame
+		 * at pitch 60, wrapping over the 16-byte square sample. */
+		poke2(&dev[0x3a], 16), poke2(&dev[0x3c], 0x300);
+		dev[0x3e] = 0xff;
+		emu_deo(0x3f, 60);
+		assert(v->playing && v->looping && v->stage == AUDIO_DONE);
+		assert(v->gain_q16 == (Sint32)255 << 16 && v->position_q8 == 0);
+		assert(uxn_audio_used());
+		uxn_audio_render(block, 64, rate);
+		assert(v->position_q8 == 0 && !v->finished); /* 64 frames = four wraps */
+		assert(block[0] == 127 * 255 && block[1] == 32385);
+		assert(block[8 * 2] == -128 * 255 && block[8 * 2 + 1] == -32640);
+		assert(block[16 * 2] == 127 * 255);
+
+		/* Pitch 72 doubles the byte rate; DEI mirrors the cursor. */
+		emu_deo(0x3f, 72);
+		assert(v->playing && v->note == 72 && v->position_q8 == 0);
+		uxn_audio_render(block, 7, rate);
+		assert(v->position_q8 == 14 << 8);
+		assert(emu_dei(0x32) == 0 && dev[0x33] == 14);
+
+		/* Right-side volume zero: only the left output sounds. */
+		dev[0x3e] = 0xf0;
+		emu_deo(0x3f, 60);
+		uxn_audio_render(block, 1, rate);
+		assert(block[0] == 127 * 255 && block[1] == 0);
+
+		/* Release-only envelope (#0008): zero stages jump straight to
+		 * the 50% hold, then the release ramps 128 to 0 over 8192
+		 * frames, and the note-end vector fires once. The vector at
+		 * 0x100 increments the byte at 0x200. */
+		poke2(&dev[0x38], 0x0008);
+		poke2(&dev[0x30], 0x100);
+		ram[0x100] = 0xa0, ram[0x101] = 0x02, ram[0x102] = 0x00;
+		ram[0x103] = 0x14;
+		ram[0x104] = 0x80, ram[0x105] = 0x01;
+		ram[0x106] = 0x18;
+		ram[0x107] = 0xa0, ram[0x108] = 0x02, ram[0x109] = 0x00;
+		ram[0x10a] = 0x15, ram[0x10b] = 0x00;
+		emu_deo(0x3f, 60);
+		assert(v->stage == AUDIO_ATTACK && !v->stage_frames);
+		uxn_audio_render(block, 1, rate);
+		assert(emu_dei(0x34) == 127);
+		uxn_audio_render(block, 4095, rate);
+		assert(emu_dei(0x34) == 64);
+		uxn_audio_render(block, 4096, rate);
+		assert(!v->playing && v->finished && !emu_dei(0x34));
+		assert(v->position_q8 >> 8 == 16);
+		uxn_cli_audio();
+		assert(ram[0x200] == 1 && !v->finished);
+		uxn_cli_audio();
+		assert(ram[0x200] == 1);
+
+		/* One-shot sample with envelope (#1001: attack 1, release 1):
+		 * the sample ends during the 1024-frame attack and releases
+		 * from the current gain. */
+		poke2(&dev[0x38], 0x1001);
+		emu_deo(0x3f, 0x80 | 60);
+		assert(v->playing && !v->looping && v->stage == AUDIO_ATTACK);
+		uxn_audio_render(block, 16, rate);
+		assert(v->ended && v->playing && v->stage == AUDIO_RELEASE);
+		assert(v->position_q8 == 16 << 8);
+		assert(emu_dei(0x34) == 3); /* 16 attack frames: 16x16320 >> 16 */
+		uxn_audio_render(block, 1100, rate);
+		assert(!v->playing && v->finished && !emu_dei(0x34));
+		uxn_cli_audio();
+		assert(ram[0x200] == 2);
+
+		/* Retriggering replaces the running note. */
+		emu_deo(0x3f, 60);
+		uxn_audio_render(block, 10, rate);
+		assert(v->position_q8 == 10 << 8 && v->playing);
+		emu_deo(0x3f, 72);
+		assert(v->position_q8 == 0 && v->note == 72 && !v->finished);
+
+		/* Seeking the r/w position port moves the cursor. A DEO2 of the
+		 * short stores the high byte into dev, then runs the low-byte
+		 * handler, which reads the pair. */
+		emu_deo(0x3f, 60); /* one byte per frame */
+		dev[0x32] = 0;
+		emu_deo(0x33, 5);
+		assert(v->position_q8 == 5 << 8);
+		uxn_audio_render(block, 2, rate);
+		assert(v->position_q8 == 7 << 8);
+		assert(emu_dei(0x32) == 0 && dev[0x33] == 7);
+		dev[0x32] = 0;
+		emu_deo(0x33, 99);
+		assert(v->position_q8 == 16 << 8); /* clamped to the length */
+
+		/* A zero-length sample reports a finished note. */
+		poke2(&dev[0x3a], 0);
+		emu_deo(0x3f, 60);
+		assert(!v->playing && v->finished);
+
+		/* No live voices render silence. */
+		audio_reset();
+		assert(!uxn_audio_used());
+		memset(block, 0x55, sizeof(block));
+		uxn_audio_render(block, 4, rate);
+		assert(!block[0] && !block[7] && block[8] == 0x5555);
+	}
 
 	/* Expansion device: fill, copy. */
 	{
