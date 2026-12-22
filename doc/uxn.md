@@ -26,6 +26,21 @@ load /sdcard/solaros_native_uxn.app.elf /sdcard/roms/nx.uxn
 
 At boot the graphical runner reports the host display size to the ROM, for example 480×320 on color QEMU. Smaller guest screens are centered at their original size. Larger screens are scaled down to fit, with the pointer mapped into the same rectangle. ROMs can resize the screen and change the four-color palette while running. The maximum guest size is 1024 pixels per axis.
 
+## Plumb
+
+ROMs hand files and URLs to other apps through plumb by writing a message to
+the synthetic `sys/plumb` file: one `key:value` header per line, an optional
+blank line, then an optional free-form body. `path:` is resolved relative to
+the ROM's working directory (the ROM's directory), and stays there; `to:`
+addresses a target directly, and every other header and the body pass through
+verbatim. Writes become one message per file close, dispatched by the
+shell's plumb service; when the service is absent, `sys/plumb` behaves like a
+missing file and the ROM continues standalone.
+
+```text
+(write sys/plumb "to: edit\npath: notes/todo.md\nfocus: yes\n")
+```
+
 ## Controls
 
 Keyboard text is delivered to the Varvara Controller device, matching upstream `uxn2`: printable characters go to `Controller/key`, and Enter is delivered as carriage return (`\r`). Modifier chords are reported through the Controller button byte: Ctrl is bit 0 (`0x01`), Alt is bit 1 (`0x02`), Shift is bit 2 (`0x04`), and Home is bit 3 (`0x08`); a bare modifier press or release is also delivered. Note that the OS session switcher consumes Alt chords, so ROMs that offer both should be driven through Ctrl chords.

@@ -159,7 +159,7 @@ uxn_platform_rom_close(void)
 @| File device ------------------------------------------------------- */
 
 typedef struct {
-	bool stream_open, dir_open;
+	bool stream_open, dir_open, plumb_sink;
 	uint64_t offset;
 	char path[SOLAR_OS_NATIVE_FS_PATH_MAX + 1];
 	Uint8 read_buffer[1024];
@@ -179,12 +179,266 @@ file_state(unsigned id)
 	return &platform_files[id & 1];
 }
 
+/*
+@| Plumb producer ---------------------------------------------------- */
+
+/* sys/plumb is a host-synthesized file: writes become drop messages for
+ * the ROM's slug, reads see an empty file, and no Varvara device
+ * semantics change. See doc/design/plumb.md, phase 3. */
+#define PLUMB_MESSAGE_MAX 2048
+
+static char plumb_stage[PLUMB_MESSAGE_MAX + 1];
+static char plumb_built[PLUMB_MESSAGE_MAX + 1];
+static const solar_os_native_plumb_api_v1_t *plumb_service;
+
+static bool
+plumb_is_sys(const char *path)
+{
+	size_t i;
+	const char want[] = "sys/plumb";
+	for(i = 0; i < sizeof(want) - 1U; i++)
+		if(path[i] != want[i]) return false;
+	return path[sizeof(want) - 1U] == 0;
+}
+
+static bool
+plumb_text_equal(const char *a, const char *b)
+{
+	size_t i;
+	for(i = 0; a[i] && a[i] == b[i]; i++);
+	return a[i] == b[i];
+}
+
+static bool
+plumb_available(void)
+{
+	return plumb_service != NULL && plumb_service->post != NULL;
+}
+
+/* The drop sender is the ROM's launch slug: the ROM file's basename
+ * without .rom, lowercased onto the sender grammar. */
+static void
+plumb_slug(char *out, unsigned cap)
+{
+	const char *base = last_slash(rom_path);
+	unsigned i = 0;
+	base = base ? base + 1 : rom_path;
+	while(*base && !(base[0] == '.' && plumb_text_equal(base, ".rom"))) {
+		char c = *base;
+		if(c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+		if((c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-') c = '-';
+		if(i + 1U >= cap) break;
+		out[i++] = c, base++;
+	}
+	if(!i) out[i++] = 'u', out[i++] = 'x', out[i++] = 'n';
+	out[i] = 0;
+}
+
+static size_t
+plumb_append(char *out, size_t cap, size_t used, const char *data, size_t length)
+{
+	if(used + length + 1U > cap) return 0;
+	memcpy(out + used, data, length);
+	out[used + length] = 0;
+	return used + length;
+}
+
+/* Translate one path value into a host path. Relative values join the
+ * workspace root; ROM-absolute values are workspace-rooted in ROM space
+ * and translate under it; a host-absolute path inside the workspace, or
+ * host content that arrived from outside (an existing file), passes
+ * through verbatim. Anything that would leave the workspace is
+ * dropped-malformed. Returns the host-path length or 0 on failure. */
+static size_t
+plumb_host_path(const char *value, size_t length, char *out, size_t cap)
+{
+	char item[SOLAR_OS_NATIVE_FS_PATH_MAX + 1];
+	char candidate[SOLAR_OS_NATIVE_FS_PATH_MAX + 1];
+	size_t used = 0;
+	if(!length || length > SOLAR_OS_NATIVE_FS_PATH_MAX) return 0;
+	memcpy(item, value, length);
+	item[length] = 0;
+	if(item[0] == '/') {
+		if(uxn_workspace_contains(workspace_root, item, fs_service->normalize)) {
+			if(length + 1U > cap) return 0;
+			memcpy(out, item, length), out[length] = 0;
+			return length;
+		}
+		solar_os_native_fs_metadata_v1_t metadata;
+		if(fs_service->stat(item, &metadata) == SOLAR_OS_NATIVE_OK &&
+			metadata.type == SOLAR_OS_NATIVE_FS_FILE) {
+			if(length + 1U > cap) return 0;
+			memcpy(out, item, length), out[length] = 0;
+			return length;
+		}
+		used = plumb_append(candidate, sizeof(candidate), 0,
+			workspace_root, strlen(workspace_root));
+		if(workspace_root[strlen(workspace_root) - 1U] != '/')
+			used = plumb_append(candidate, sizeof(candidate), used, "/", 1);
+		used = plumb_append(candidate, sizeof(candidate), used, item + 1, length - 1);
+	} else {
+		used = plumb_append(candidate, sizeof(candidate), 0,
+			workspace_root, strlen(workspace_root));
+		if(workspace_root[strlen(workspace_root) - 1U] != '/')
+			used = plumb_append(candidate, sizeof(candidate), used, "/", 1);
+		used = plumb_append(candidate, sizeof(candidate), used, item, length);
+	}
+	if(!used) return 0;
+	if(fs_service->normalize(candidate, out, cap) != SOLAR_OS_NATIVE_OK) return 0;
+	if(!uxn_workspace_contains(workspace_root, out, fs_service->normalize)) return 0;
+	return strlen(out);
+}
+
+/* Rewrite the message: resolve path values into host paths, record the
+ * workspace root as wdir, carry the rest verbatim. Returns the built
+ * length or 0 on failure. */
+static size_t
+plumb_line_value(const char *line, size_t length, const char *key,
+	size_t key_length, const char **value)
+{
+	size_t i;
+	if(length < key_length || line[0] == ':') return 0;
+	for(i = 0; i < key_length; i++)
+		if(line[i] != key[i]) return 0;
+	if(length < key_length + 1U || line[key_length] != ':') return 0;
+	*value = line + key_length + 1U;
+	return length - key_length - 1U;
+}
+
+/* Trim one path value of surrounding space or tab; returns the trimmed
+ * length, moving *value forward. */
+static size_t
+plumb_trim(const char **value, size_t length)
+{
+	while(length && (**value == ' ' || **value == '\t')) (*value)++, length--;
+	while(length && ((*value)[length - 1U] == ' ' || (*value)[length - 1U] == '\t'))
+		length--;
+	return length;
+}
+
+/* Rewrite the message for the host drop: resolve path values into host
+ * paths, record the workspace root as wdir (adding it when the ROM did
+ * not), carry every other header and the body verbatim. Returns the
+ * built length or 0 on failure. */
+static size_t
+plumb_build(const char *src, size_t length)
+{
+	size_t used = 0, i = 0;
+	bool seen_wdir = false;
+	while(i < length) {
+		size_t line_start = i;
+		while(i < length && src[i] != '\n') i++;
+		size_t line_length = i - line_start;
+		bool had_newline = i < length;
+		if(had_newline) i++;
+		if(line_length && src[line_start + line_length - 1U] == '\r') line_length--;
+		if(!line_length) {
+			/* Blank line: the body follows verbatim. Record the workspace
+			 * root when the ROM did not. */
+			if(!seen_wdir) {
+				used = plumb_append(plumb_built, sizeof(plumb_built), used, "wdir:", 5U);
+				used = plumb_append(plumb_built, sizeof(plumb_built), used,
+					workspace_root, strlen(workspace_root));
+				used = plumb_append(plumb_built, sizeof(plumb_built), used, "\n", 1);
+			}
+			used = plumb_append(plumb_built, sizeof(plumb_built), used, "\n", 1);
+			if(had_newline && i < length)
+				used = plumb_append(plumb_built, sizeof(plumb_built), used,
+					src + i, length - i);
+			return used;
+		}
+		const char *value;
+		size_t value_length;
+		if(plumb_line_value(src + line_start, line_length, "wdir", 4U, &value)) {
+			seen_wdir = true;
+			used = plumb_append(plumb_built, sizeof(plumb_built), used, "wdir:", 5U);
+			used = plumb_append(plumb_built, sizeof(plumb_built), used,
+				workspace_root, strlen(workspace_root));
+			if(had_newline) used = plumb_append(plumb_built, sizeof(plumb_built), used, "\n", 1);
+			continue;
+		}
+		value_length = plumb_line_value(src + line_start, line_length,
+			"path", 4U, &value);
+		if(value_length) {
+			value_length = plumb_trim(&value, value_length);
+			if(value_length) {
+				char host[SOLAR_OS_NATIVE_FS_PATH_MAX + 1];
+				size_t host_length = plumb_host_path(value, value_length,
+					host, sizeof(host));
+				if(!host_length) return 0;
+				used = plumb_append(plumb_built, sizeof(plumb_built), used, "path:", 5U);
+				used = plumb_append(plumb_built, sizeof(plumb_built), used, host, host_length);
+				if(had_newline) used = plumb_append(plumb_built, sizeof(plumb_built), used, "\n", 1);
+				continue;
+			}
+		}
+		used = plumb_append(plumb_built, sizeof(plumb_built), used,
+			src + line_start, line_length);
+		if(had_newline) used = plumb_append(plumb_built, sizeof(plumb_built), used, "\n", 1);
+	}
+	if(!seen_wdir) {
+		used = plumb_append(plumb_built, sizeof(plumb_built), used, "wdir:", 5U);
+		used = plumb_append(plumb_built, sizeof(plumb_built), used,
+			workspace_root, strlen(workspace_root));
+		used = plumb_append(plumb_built, sizeof(plumb_built), used, "\n", 1);
+	}
+	return used;
+}
+
+/* Stage the pending message into the host drop with the staged-rename
+ * protocol, retrying the rename once after the startup sweep race.
+ * Returns the staged length or 0. */
+static unsigned
+plumb_dispatch(unsigned len)
+{
+	char sender[26];
+	size_t built;
+	if(!len || len > PLUMB_MESSAGE_MAX) return 0;
+	if(!plumb_available()) return 0;
+	built = plumb_build(plumb_stage, len);
+	if(!built) return 0;
+	plumb_slug(sender, sizeof(sender));
+	/* Signal the dispatcher: it validates, stages the drop slot, and
+	 * wakes its consumer, which routes and launches the target. The
+	 * signal itself carries no routing knowledge. */
+	if(plumb_service->post(sender, plumb_built, built) != SOLAR_OS_NATIVE_OK)
+		return 0;
+	return len;
+}
+
+/* The pending message: bytes accepted from the ROM's write DEO2, staged
+ * at the next VM event boundary (SPEC.md §2.3: hosts consume control
+ * files only between VM events, one message pending per control file). A
+ * zero-length write stages nothing; a write past the message cap marks
+ * the pending message dead — the ROM still sees the bytes accepted, the
+ * host never stages it (rejected, never retried). A fresh (truncating)
+ * name write replaces the pending message. */
+static size_t plumb_pending_length;
+static bool plumb_pending_dead;
+
+static void
+plumb_poll(void)
+{
+	if(!plumb_pending_length) return;
+	if(!plumb_pending_dead) (void)plumb_dispatch((unsigned)plumb_pending_length);
+	plumb_pending_length = 0;
+	plumb_pending_dead = false;
+}
+
 unsigned
 uxn_platform_file_stat(const char *path, unsigned *size, unsigned *dir)
 {
-	const char *resolved = guest_resolve(path);
+	const char *resolved;
 	solar_os_native_fs_metadata_v1_t metadata;
 	*size = 0, *dir = 0;
+	if(plumb_is_sys(path)) {
+		/* Write-only synthetic file: present with its pending size when the
+		 * plumb service is up, missing-path behavior when it is not. */
+		if(!plumb_available()) return 0;
+		*size = (unsigned)plumb_pending_length;
+		return 1;
+	}
+	resolved = guest_resolve(path);
 	if(!resolved) return 0;
 	if(fs_service->stat(resolved, &metadata) != SOLAR_OS_NATIVE_OK) return 0;
 	*size = (unsigned)metadata.bytes;
@@ -196,10 +450,13 @@ unsigned
 uxn_platform_file_open_read(unsigned id, const char *path)
 {
 	platform_file_t *file = file_state(id);
-	const char *resolved = guest_resolve(path);
+	const char *resolved;
 	solar_os_native_fs_metadata_v1_t metadata;
+	if(plumb_is_sys(path))
+		return UXN_FILE_NONE; /* write-only: reads fail honestly */
+	resolved = guest_resolve(path);
 	if(!resolved) return UXN_FILE_NONE;
-	file->stream_open = false, file->dir_open = false;
+	file->stream_open = false, file->dir_open = false, file->plumb_sink = false;
 	file->offset = 0, file->index = 0, file->count = 0, file->more = false;
 	file->read_index = 0, file->read_count = 0;
 	if(fs_service->stat(resolved, &metadata) != SOLAR_OS_NATIVE_OK) return UXN_FILE_NONE;
@@ -219,8 +476,18 @@ unsigned
 uxn_platform_file_open_write(unsigned id, const char *path, unsigned append)
 {
 	platform_file_t *file = file_state(id);
-	const char *resolved = guest_resolve(path);
-	file->stream_open = false, file->dir_open = false;
+	const char *resolved;
+	file->stream_open = false, file->dir_open = false, file->plumb_sink = false;
+	if(plumb_is_sys(path)) {
+		if(!plumb_available()) return UXN_FILE_NONE;
+		file->plumb_sink = true;
+		file->stream_open = true;
+		file->offset = append ? plumb_pending_length : 0;
+		if(!append) plumb_pending_dead = false;
+		file->read_index = 0, file->read_count = 0;
+		return UXN_FILE_FILE;
+	}
+	resolved = guest_resolve(path);
 	if(!resolved) return UXN_FILE_NONE;
 	file->offset = 0;
 	file->read_index = 0, file->read_count = 0;
@@ -248,6 +515,7 @@ uxn_platform_file_read(unsigned id, Uint8 *dest, unsigned len)
 	platform_file_t *file = file_state(id);
 	size_t read_length = 0;
 	if(!file->stream_open || !len) return 0;
+	if(file->plumb_sink) return 0;
 	if(len < sizeof(file->read_buffer) && solar_os_native_fs_has_revision(fs_service)) {
 		const uint32_t revision = fs_service->revision();
 		if(file->read_revision != revision || file->read_count - file->read_index < len) {
@@ -281,6 +549,21 @@ uxn_platform_file_write(unsigned id, const Uint8 *src, unsigned len)
 	platform_file_t *file = file_state(id);
 	size_t written = 0;
 	if(!file->stream_open) return 0;
+	if(file->plumb_sink) {
+		if(!len) return 0;
+		if(file->offset + len > PLUMB_MESSAGE_MAX) {
+			/* Over the message cap: the pending message is dead; the ROM
+			 * still sees the bytes accepted, the host never stages it. */
+			plumb_pending_dead = true;
+			plumb_pending_length = 0;
+			file->offset += len;
+			return len;
+		}
+		memcpy(plumb_stage + file->offset, src, len);
+		plumb_pending_length = file->offset + len;
+		file->offset += len;
+		return len;
+	}
 	if(fs_service->write_at(file->path, file->offset, src, len, true, &written) !=
 		SOLAR_OS_NATIVE_OK)
 		written = 0;
@@ -317,7 +600,7 @@ void
 uxn_platform_file_close(unsigned id)
 {
 	platform_file_t *file = file_state(id);
-	file->stream_open = false, file->dir_open = false;
+	file->stream_open = false, file->dir_open = false, file->plumb_sink = false;
 	file->read_index = 0, file->read_count = 0;
 }
 
@@ -332,9 +615,11 @@ uxn_platform_file_delete(const char *path)
 unsigned
 uxn_platform_file_make_dirs(const char *path)
 {
-	const char *resolved = guest_resolve(path);
+	const char *resolved;
 	const char *slash;
 	char parent[SOLAR_OS_NATIVE_FS_PATH_MAX + 1];
+	if(plumb_is_sys(path)) return 1; /* synthetic: nothing to create */
+	resolved = guest_resolve(path);
 	if(!resolved) return 0;
 	slash = last_slash(resolved);
 	if(!slash) return 1;
@@ -693,6 +978,10 @@ main(int argc, char **argv)
 		SOLAR_OS_NATIVE_THROUGH(solar_os_native_foreground_api_v1_t, console_gfx_release));
 	memory_service = solar_os_native_memory_get(host->get_service,
 		SOLAR_OS_NATIVE_THROUGH(solar_os_native_memory_api_v1_t, realloc_class));
+	/* Optional: without it sys/plumb behaves like a missing file and the
+	 * ROM continues standalone (plumb_available(), doc/design/plumb.md). */
+	plumb_service = solar_os_native_plumb_get(host->get_service,
+		SOLAR_OS_NATIVE_THROUGH(solar_os_native_plumb_api_v1_t, post));
 	if(!fs_service || !memory_service || !foreground) {
 		static const char message[] = "Uxn requires a compatible SolarOS firmware.\n";
 		host->write_utf8(message, sizeof(message) - 1U);
@@ -737,12 +1026,14 @@ main(int argc, char **argv)
 	}
 #endif
 	const bool booted = uxn_eval(0x100);
+	plumb_poll(); /* the reset vector may have written sys/plumb */
 	if(booted && !dev[0x0f]) uxn_cli_args(argc - rom_index - 1, argv + rom_index + 1);
 	if(booted && screen_reqdraw && !dev[0x0f] && check_session()) screen_redraw();
 	if(booted && (screen_gfx || console_vector || screen_vector || controller_vector || mouse_vector)) {
 		uint64_t next_frame_us = foreground->time_us();
 		while(!dev[0x0f] && check_session()) {
 			const uint64_t now = foreground->time_us();
+			plumb_poll(); /* between VM events */
 			drain_input();
 			{
 				int px, py;
@@ -761,6 +1052,7 @@ main(int argc, char **argv)
 		}
 	}
 	out_flush();
+	plumb_poll(); /* a ROM exiting right after a write still dispatches */
 	screen_release();
 	system_release_banks();
 	{

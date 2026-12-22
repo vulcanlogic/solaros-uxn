@@ -4,7 +4,11 @@
  * test ROMs (assembled from uxn_test_console.tal and uxn_test_file.tal) and
  * compares their output against the upstream uxncli oracle.
  */
+/* On Darwin the POSIX feature request lowers __DARWIN_C_LEVEL below full and
+     * hides mkdtemp; leave the strict-ANSI mode only where it is required. */
+#if !defined(__APPLE__)
 #define _POSIX_C_SOURCE 200809L
+#endif
 #include <assert.h>
 #include <dirent.h>
 #include <stdio.h>
