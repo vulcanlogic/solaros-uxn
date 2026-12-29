@@ -1,7 +1,8 @@
 # Uxn for SolarOS
 
-Run Varvara 79K ROMs on ESP32-S3 devices with PSRAM. Install either runner from
-a compatible SolarOS module catalog.
+Run Varvara 79K ROMs on SolarOS devices with executable PSRAM and native-module
+support. Artifacts are available for ESP32-S3, ESP32-P4 and ESP32-S31. Install
+either runner from a compatible SolarOS module catalog.
 
 - `pkg install uxn` installs the graphical runner for devices with a display.
   Run `uxn /sdcard/roms/app.rom` or open a `.rom` file from Files.
@@ -14,8 +15,8 @@ session behavior.
 ## Build
 
 Place this checkout beside a compatible `solar_os` checkout. Use CMake 3.18 or
-later, Python 3.11 or later, and the target firmware's Xtensa toolchain with
-`xtensa-esp32s3-elf-gcc` on `PATH`. Both packages use the same runner source and
+later, Python 3.11 or later, and the target firmware's toolchain with
+`xtensa-esp32s3-elf-gcc` or `riscv32-esp-elf-gcc` on `PATH`. Both packages use the same runner source and
 SolarOS native component builder. The builder validates imports, relocations,
 and the lifecycle manifest.
 
@@ -25,6 +26,9 @@ cmake --build build/uxn --target elf
 cmake -S packages/uxncli -B build/uxncli
 cmake --build build/uxncli --target elf
 ```
+
+The default target is ESP32-S3. Pass `-DIDF_TARGET=esp32p4` or
+`-DIDF_TARGET=esp32s31` with a separate build directory for each RISC-V target.
 
 Pass `-DSOLAROS_FIRMWARE_PROJECT_DIR=/path/to/solar_os` if the firmware checkout
 is elsewhere. The outputs are `build/uxn/solaros_native_uxn.app.elf` and

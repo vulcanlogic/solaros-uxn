@@ -1,6 +1,6 @@
 # Uxn
 
-Uxn is an external foreground app for ESP32-S3 devices with PSRAM. It runs [Varvara](https://wiki.xxiivv.com/site/varvara.html) 79K ROMs through the vendored upstream Uxn core. Two runners share one core: `uxn` attaches a Screen, Controller and Mouse for graphical ROMs on devices with a display, and `uxncli` runs the same ROMs against the shell's console with no Screen device. No ROM images are bundled.
+Uxn is an external foreground app for compatible SolarOS devices with executable PSRAM and native-module support. Target artifacts are available for ESP32-S3, ESP32-P4 and ESP32-S31. It runs [Varvara](https://wiki.xxiivv.com/site/varvara.html) 79K ROMs through the vendored upstream Uxn core. Two runners share one core: `uxn` attaches a Screen, Controller and Mouse for graphical ROMs on devices with a display, and `uxncli` runs the same ROMs against the shell's console with no Screen device. No ROM images are bundled.
 
 ## Quick reference
 
