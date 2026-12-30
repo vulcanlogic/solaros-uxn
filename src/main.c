@@ -182,13 +182,36 @@ file_state(unsigned id)
 /*
 @| Plumb producer ---------------------------------------------------- */
 
-/* sys/plumb is a host-synthesized file: writes become drop messages for
- * the ROM's slug, reads see an empty file, and no Varvara device
- * semantics change. See doc/design/plumb.md, phase 3. */
+/* sys/plumb is a host-synthesized file: writes become one plumb request
+ * for the writing ROM, dispatched to the native plumb service between VM
+ * events; reads fail honestly and no Varvara device semantics change.
+ * The native ABI (v1) carries a typed request, so the module parses the
+ * message into the request fields: to, url and focus pass through, the
+ * cursor, line and col headers rebuild one position argument, and path
+ * resolves into host space with the workspace root riding as wdir.
+ * Headers the ABI cannot represent are not forwarded. Malformed
+ * requests drop with a host-side log; the ROM always sees its bytes
+ * accepted. See doc/design/plumb.md, phase 3. */
 #define PLUMB_MESSAGE_MAX 2048
+#define PLUMB_VALUE_MAX 255
+#define PLUMB_POSITION_MAX 24
+
+typedef struct {
+	char to[PLUMB_VALUE_MAX + 1];
+	size_t to_length;
+	char url[PLUMB_VALUE_MAX + 1];
+	size_t url_length;
+	char path[SOLAR_OS_NATIVE_FS_PATH_MAX + 1];
+	size_t path_length;
+	char position[PLUMB_POSITION_MAX + 1];
+	size_t position_length;
+	const char *body;
+	size_t body_length;
+	bool focus;
+} plumb_request_t;
 
 static char plumb_stage[PLUMB_MESSAGE_MAX + 1];
-static char plumb_built[PLUMB_MESSAGE_MAX + 1];
+static plumb_request_t plumb_request;
 static const solar_os_native_plumb_api_v1_t *plumb_service;
 
 static bool
@@ -264,24 +287,8 @@ plumb_host_path(const char *value, size_t length, char *out, size_t cap)
 	return strlen(out);
 }
 
-/* Rewrite the message: resolve path values into host paths, record the
- * workspace root as wdir, carry the rest verbatim. Returns the built
- * length or 0 on failure. */
-static size_t
-plumb_line_value(const char *line, size_t length, const char *key,
-	size_t key_length, const char **value)
-{
-	size_t i;
-	if(length < key_length || line[0] == ':') return 0;
-	for(i = 0; i < key_length; i++)
-		if(line[i] != key[i]) return 0;
-	if(length < key_length + 1U || line[key_length] != ':') return 0;
-	*value = line + key_length + 1U;
-	return length - key_length - 1U;
-}
-
-/* Trim one path value of surrounding space or tab; returns the trimmed
- * length, moving *value forward. */
+/* Trim one header value of surrounding space or tab; returns the trimmed
+ * length, moving *value forward. The host parser trims the same way. */
 static size_t
 plumb_trim(const char **value, size_t length)
 {
@@ -291,15 +298,80 @@ plumb_trim(const char **value, size_t length)
 	return length;
 }
 
-/* Rewrite the message for the host drop: resolve path values into host
- * paths, record the workspace root as wdir (adding it when the ROM did
- * not), carry every other header and the body verbatim. Returns the
- * built length or 0 on failure. */
-static size_t
-plumb_build(const char *src, size_t length)
+/* Reject a header value the host grammar rejects: over the value cap or
+ * carrying control characters. Empty values are handled per key. */
+static bool
+plumb_value_valid(const char *value, size_t length)
 {
-	size_t used = 0, i = 0;
-	bool seen_wdir = false;
+	size_t i;
+	if(length > PLUMB_VALUE_MAX) return false;
+	for(i = 0; i < length; i++) {
+		const unsigned char c = (unsigned char)value[i];
+		if(c <= 0x1f || c == 0x7f) return false;
+	}
+	return true;
+}
+
+/* Parse one decimal header value: digits only, at most nine, matching
+ * the host position grammar. Returns false otherwise. */
+static bool
+plumb_number_value(const char *value, size_t length, size_t *out)
+{
+	size_t i;
+	*out = 0;
+	if(!length || length > 9U) return false;
+	for(i = 0; i < length; i++) {
+		if(value[i] < '0' || value[i] > '9') return false;
+		*out = *out * 10U + (size_t)(value[i] - '0');
+	}
+	return true;
+}
+
+/* Render one number into out; returns the digit count. */
+static size_t
+plumb_render_number(char *out, size_t value)
+{
+	char digits[10];
+	size_t used = 0, i;
+	do {
+		digits[used++] = (char)('0' + value % 10U);
+		value /= 10U;
+	} while(value);
+	for(i = 0; i < used; i++)
+		out[i] = digits[used - 1U - i];
+	return used;
+}
+
+/* Copy one forwarded value into its request buffer. Returns false when
+ * the value does not fit. */
+static bool
+plumb_copy(char *out, size_t cap, size_t *length, const char *value,
+	size_t value_length)
+{
+	if(value_length >= cap) return false;
+	memcpy(out, value, value_length);
+	out[value_length] = 0;
+	*length = value_length;
+	return true;
+}
+
+/* Parse the staged message into the typed request the native ABI v1
+ * carries. Header values trim like the host parser; recognized keys
+ * follow its grammar, so duplicates, an invalid focus, broken position
+ * pairs, control characters and oversized values drop the message.
+ * cursor needs no line or col, line and col go together, and a cursor
+ * beside line or col drops: the host rejects all three shapes. A ROM
+ * wdir is replaced by the workspace root at dispatch. Lines the ABI
+ * cannot represent are not forwarded. Returns true with the request
+ * filled, false when the message is malformed. */
+static bool
+plumb_parse(const char *src, size_t length, plumb_request_t *request)
+{
+	size_t i = 0;
+	bool to_seen = false, url_seen = false, path_seen = false, focus_seen = false;
+	bool cursor_seen = false, line_seen = false, col_seen = false;
+	size_t cursor_value = 0, line_value = 0, col_value = 0, used;
+	memset(request, 0, sizeof(*request));
 	while(i < length) {
 		size_t line_start = i;
 		while(i < length && src[i] != '\n') i++;
@@ -308,78 +380,105 @@ plumb_build(const char *src, size_t length)
 		if(had_newline) i++;
 		if(line_length && src[line_start + line_length - 1U] == '\r') line_length--;
 		if(!line_length) {
-			/* Blank line: the body follows verbatim. Record the workspace
-			 * root when the ROM did not. */
-			if(!seen_wdir) {
-				used = plumb_append(plumb_built, sizeof(plumb_built), used, "wdir:", 5U);
-				used = plumb_append(plumb_built, sizeof(plumb_built), used,
-					workspace_root, strlen(workspace_root));
-				used = plumb_append(plumb_built, sizeof(plumb_built), used, "\n", 1);
+			/* Blank line: the body follows verbatim. */
+			if(had_newline && i < length) {
+				request->body = src + i;
+				request->body_length = length - i;
 			}
-			used = plumb_append(plumb_built, sizeof(plumb_built), used, "\n", 1);
-			if(had_newline && i < length)
-				used = plumb_append(plumb_built, sizeof(plumb_built), used,
-					src + i, length - i);
-			return used;
+			break;
 		}
-		const char *value;
-		size_t value_length;
-		if(plumb_line_value(src + line_start, line_length, "wdir", 4U, &value)) {
-			seen_wdir = true;
-			used = plumb_append(plumb_built, sizeof(plumb_built), used, "wdir:", 5U);
-			used = plumb_append(plumb_built, sizeof(plumb_built), used,
-				workspace_root, strlen(workspace_root));
-			if(had_newline) used = plumb_append(plumb_built, sizeof(plumb_built), used, "\n", 1);
-			continue;
-		}
-		value_length = plumb_line_value(src + line_start, line_length,
-			"path", 4U, &value);
-		if(value_length) {
-			value_length = plumb_trim(&value, value_length);
-			if(value_length) {
-				char host[SOLAR_OS_NATIVE_FS_PATH_MAX + 1];
-				size_t host_length = plumb_host_path(value, value_length,
-					host, sizeof(host));
-				if(!host_length) return 0;
-				used = plumb_append(plumb_built, sizeof(plumb_built), used, "path:", 5U);
-				used = plumb_append(plumb_built, sizeof(plumb_built), used, host, host_length);
-				if(had_newline) used = plumb_append(plumb_built, sizeof(plumb_built), used, "\n", 1);
-				continue;
+		const char *line = src + line_start;
+		const char *colon = memchr(line, ':', line_length);
+		if(!colon) continue; /* not representable through the typed ABI */
+		const char *value = colon + 1;
+		size_t key_length = (size_t)(colon - line);
+		size_t value_length = line_length - key_length - 1U;
+		size_t trimmed = plumb_trim(&value, value_length);
+		if(key_length == 2 && !memcmp(line, "to", 2U)) {
+			if(to_seen) return false;
+			to_seen = true;
+			if(trimmed && !plumb_value_valid(value, trimmed)) return false;
+			if(trimmed && !plumb_copy(request->to, sizeof(request->to),
+				&request->to_length, value, trimmed)) return false;
+		} else if(key_length == 3 && !memcmp(line, "url", 3U)) {
+			if(url_seen) return false;
+			url_seen = true;
+			if(trimmed && !plumb_value_valid(value, trimmed)) return false;
+			if(trimmed && !plumb_copy(request->url, sizeof(request->url),
+				&request->url_length, value, trimmed)) return false;
+		} else if(key_length == 4 && !memcmp(line, "path", 4U)) {
+			if(path_seen) return false;
+			path_seen = true;
+			if(trimmed && !plumb_value_valid(value, trimmed)) return false;
+			if(trimmed) {
+				trimmed = plumb_host_path(value, trimmed,
+					request->path, sizeof(request->path));
+				if(!trimmed || trimmed > PLUMB_VALUE_MAX) return false;
+				request->path_length = trimmed;
 			}
+		} else if(key_length == 5 && !memcmp(line, "focus", 5U)) {
+			if(focus_seen) return false;
+			focus_seen = true;
+			if(trimmed == 3U && !memcmp(value, "yes", 3U)) request->focus = true;
+			else if(trimmed == 2U && !memcmp(value, "no", 2U)) request->focus = false;
+			else return false;
+		} else if(key_length == 6 && !memcmp(line, "cursor", 6U)) {
+			if(cursor_seen) return false;
+			cursor_seen = true;
+			if(!plumb_number_value(value, trimmed, &cursor_value)) return false;
+		} else if(key_length == 4 && !memcmp(line, "line", 4U)) {
+			if(line_seen) return false;
+			line_seen = true;
+			if(!plumb_number_value(value, trimmed, &line_value) || !line_value) return false;
+		} else if(key_length == 3 && !memcmp(line, "col", 3U)) {
+			if(col_seen) return false;
+			col_seen = true;
+			if(!plumb_number_value(value, trimmed, &col_value) || !col_value) return false;
 		}
-		used = plumb_append(plumb_built, sizeof(plumb_built), used,
-			src + line_start, line_length);
-		if(had_newline) used = plumb_append(plumb_built, sizeof(plumb_built), used, "\n", 1);
+		/* Every other key, and a wdir, is not forwarded. */
 	}
-	if(!seen_wdir) {
-		used = plumb_append(plumb_built, sizeof(plumb_built), used, "wdir:", 5U);
-		used = plumb_append(plumb_built, sizeof(plumb_built), used,
-			workspace_root, strlen(workspace_root));
-		used = plumb_append(plumb_built, sizeof(plumb_built), used, "\n", 1);
+	if(cursor_seen && (line_seen || col_seen)) return false;
+	if(line_seen != col_seen) return false;
+	if(cursor_seen) {
+		request->position[0] = '+';
+		request->position_length = 1U + plumb_render_number(request->position + 1U,
+			cursor_value);
+	} else if(line_seen) {
+		request->position[0] = '+';
+		used = 1U + plumb_render_number(request->position + 1U, line_value);
+		request->position[used++] = ':';
+		request->position_length = used + plumb_render_number(request->position + used,
+			col_value);
 	}
-	return used;
+	if(request->position_length)
+		request->position[request->position_length] = 0;
+	return true;
 }
 
-/* Stage the pending message into the host drop with the staged-rename
- * protocol, retrying the rename once after the startup sweep race.
- * Returns the staged length or 0. */
+/* Dispatch the pending message: parse it into the typed request and
+ * hand it to the native plumb service. The dispatcher validates the
+ * request, routes through its table, and stages the target's open file
+ * or launches the app. The verdict is a ROM artifact: delivery is
+ * fire-and-forget for the ROM's viewport. Returns the staged length or
+ * 0. */
 static unsigned
 plumb_dispatch(unsigned len)
 {
-	size_t built;
 	if(!len || len > PLUMB_MESSAGE_MAX) return 0;
 	if(!plumb_available()) return 0;
-	built = plumb_build(plumb_stage, len);
-	if(!built) return 0;
-	/* Signal the dispatcher: it validates, stages the drop slot, and
-	 * wakes its consumer, which routes and launches the target. The
-	 * signal itself carries no routing knowledge. */
-	/* The dispatcher's request form carries the message text verbatim;
-	 * the shell-side core parses and routes it. The verdict is a ROM
-	 * artifact: delivery is fire-and-forget for the ROM's viewport. */
+	if(!plumb_parse(plumb_stage, len, &plumb_request)) return 0;
+	/* The ABI requires one of to, url or path. */
+	if(!plumb_request.to_length && !plumb_request.url_length &&
+		!plumb_request.path_length) return 0;
 	if(plumb_service->dispatch(&(solar_os_native_plumb_request_v1_t){
-		.body = plumb_built,
-		.body_length = built,
+		.to = plumb_request.to_length ? plumb_request.to : NULL,
+		.url = plumb_request.url_length ? plumb_request.url : NULL,
+		.path = plumb_request.path_length ? plumb_request.path : NULL,
+		.wdir = workspace_root,
+		.position = plumb_request.position_length ? plumb_request.position : NULL,
+		.body = plumb_request.body_length ? plumb_request.body : NULL,
+		.body_length = plumb_request.body_length,
+		.focus = plumb_request.focus,
 	}, NULL) != SOLAR_OS_NATIVE_OK)
 		return 0;
 	return len;

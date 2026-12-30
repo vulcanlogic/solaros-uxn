@@ -28,18 +28,15 @@ At boot the graphical runner reports the host display size to the ROM, for examp
 
 ## Plumb
 
-ROMs hand files and URLs to other apps through plumb by writing a message to
-the synthetic `sys/plumb` file: one `key:value` header per line, an optional
-blank line, then an optional free-form body. `path:` is resolved relative to
-the ROM's working directory (the ROM's directory), and stays there; `to:`
-addresses a target directly, and every other header and the body pass through
-verbatim. Writes become one message per file close, dispatched by the
-shell's plumb service; when the service is absent, `sys/plumb` behaves like a
-missing file and the ROM continues standalone.
+ROMs hand files and URLs to other apps through plumb. Write a message to the synthetic `sys/plumb` file: one `key:value` header per line, an optional blank line, then an optional free-form body. One write is one message. The host dispatches the message at the next event boundary, and a fresh write replaces the pending message. When the plumb service is absent, `sys/plumb` behaves like a missing file, and the ROM continues standalone.
+
+The host parses the message into the plumb service request. `to:` addresses a target by name. `url:` carries a full URI. `path:` is resolved against the ROM's working directory and stays inside the workspace. `cursor:` is a byte offset. `line:` and `col:` select a text position together, counted from one. `focus: yes` asks the host to launch an idle target. The body passes through verbatim. Headers that the request form cannot carry, for example `src:`, `id:`, `page:`, or `mode:`, do not reach the target. A message with no destination, or one that breaks these rules, is dropped with a host log. Delivery is fire-and-forget: the ROM sees the write succeed even when the host drops the message.
 
 ```text
 (write sys/plumb "to: edit\npath: notes/todo.md\nfocus: yes\n")
 ```
+
+ROMs are plumb targets too. A ROM image installed at `sys/app/<slug>/<slug>.rom` answers to its slug. A message addressed `to: <slug>` launches the runner with that image, and the deep link rides as console arguments after the ROM path: the file path or URL, then one position argument when the message carried one (`+cursor` or `+line:col`). Read the arguments through the Console device as on any Varvara host.
 
 ## Controls
 

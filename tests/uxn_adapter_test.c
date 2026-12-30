@@ -150,18 +150,29 @@ static void plumb_fake_put(const char *path, const char *data)
     memcpy(file->data, data, file->length);
 }
 
-/* The posted-message recorder: the module signals the dispatcher through
- * the native plumb service; the fake records what the module posted. */
-static char plumb_posted_sender[26];
-static char plumb_posted[PLUMB_FAKE_DATA_MAX];
-static size_t plumb_posted_length;
+/* The posted-request recorder: the module signals the dispatcher through
+ * the native plumb service; the fake records the typed request it
+ * posted. Empty strings mean the field was absent. */
+static char plumb_posted_to[PLUMB_VALUE_MAX + 2];
+static char plumb_posted_url[PLUMB_VALUE_MAX + 2];
+static char plumb_posted_path[SOLAR_OS_NATIVE_FS_PATH_MAX + 2];
+static char plumb_posted_wdir[SOLAR_OS_NATIVE_FS_PATH_MAX + 2];
+static char plumb_posted_position[PLUMB_POSITION_MAX + 2];
+static char plumb_posted_body[PLUMB_FAKE_DATA_MAX];
+static bool plumb_posted_focus;
+static bool plumb_posted;
 static unsigned plumb_post_calls;
 
 static void plumb_posted_reset(void)
 {
-    plumb_posted_sender[0] = 0;
-    plumb_posted[0] = 0;
-    plumb_posted_length = 0;
+    plumb_posted_to[0] = 0;
+    plumb_posted_url[0] = 0;
+    plumb_posted_path[0] = 0;
+    plumb_posted_wdir[0] = 0;
+    plumb_posted_position[0] = 0;
+    plumb_posted_body[0] = 0;
+    plumb_posted_focus = false;
+    plumb_posted = false;
     plumb_post_calls = 0;
 }
 
@@ -169,12 +180,17 @@ static int plumb_fake_post(const solar_os_native_plumb_request_v1_t *request,
     solar_os_native_plumb_result_v1_t *result)
 {
     plumb_post_calls++;
-    snprintf(plumb_posted_sender, sizeof(plumb_posted_sender), "%s",
-        request->body != NULL ? "uxn" : "(null)");
-    assert(request->body_length < sizeof(plumb_posted));
-    memcpy(plumb_posted, request->body, request->body_length);
-    plumb_posted[request->body_length] = 0;
-    plumb_posted_length = request->body_length;
+    plumb_posted = true;
+    snprintf(plumb_posted_to, sizeof(plumb_posted_to), "%s", request->to ? request->to : "");
+    snprintf(plumb_posted_url, sizeof(plumb_posted_url), "%s", request->url ? request->url : "");
+    snprintf(plumb_posted_path, sizeof(plumb_posted_path), "%s", request->path ? request->path : "");
+    snprintf(plumb_posted_wdir, sizeof(plumb_posted_wdir), "%s", request->wdir ? request->wdir : "");
+    snprintf(plumb_posted_position, sizeof(plumb_posted_position), "%s",
+        request->position ? request->position : "");
+    assert(request->body_length < sizeof(plumb_posted_body));
+    if (request->body) memcpy(plumb_posted_body, request->body, request->body_length);
+    plumb_posted_body[request->body_length] = 0;
+    plumb_posted_focus = request->focus;
     (void)result;
     return SOLAR_OS_NATIVE_OK;
 }
@@ -393,14 +409,20 @@ static void test_plumb_producer(void)
     assert(uxn_platform_file_open_write(0, "sys/plumb", false) == UXN_FILE_FILE);
     assert(uxn_platform_file_open_read(0, "sys/plumb") == UXN_FILE_NONE);
 
-    /* One write DEO2 is one message; nothing stages before the poll. */
+    /* One write DEO2 is one message; nothing stages before the poll.
+     * The message parses into the typed request: to and focus pass
+     * through, path resolves into host space, wdir is the workspace. */
     const char *message = "to: edit\npath: notes/todo.md\nfocus: yes\n";
     assert(uxn_platform_file_write(0, (const Uint8 *)message, strlen(message)) == strlen(message));
     assert(uxn_platform_file_stat("sys/plumb", &size, &dir) && size == strlen(message));
     plumb_poll();
-    assert(plumb_post_calls == 1);
-    assert(!strcmp(plumb_posted,
-        "to: edit\npath:/sdcard/work/notes/todo.md\nfocus: yes\nwdir:/sdcard/work\n"));
+    assert(plumb_post_calls == 1 && plumb_posted);
+    assert(!strcmp(plumb_posted_to, "edit"));
+    assert(!strcmp(plumb_posted_path, "/sdcard/work/notes/todo.md"));
+    assert(!strcmp(plumb_posted_wdir, "/sdcard/work"));
+    assert(!strcmp(plumb_posted_url, ""));
+    assert(!strcmp(plumb_posted_position, ""));
+    assert(plumb_posted_focus && !strcmp(plumb_posted_body, ""));
     uxn_platform_file_close(0);
 
     /* A fresh (truncating) name write replaces the pending message. */
@@ -409,8 +431,9 @@ static void test_plumb_producer(void)
     assert(uxn_platform_file_write(0, (const Uint8 *)second, strlen(second)) == strlen(second));
     plumb_poll();
     assert(plumb_post_calls == 2);
-    assert(!strcmp(plumb_posted,
-        "to: less\npath:/sdcard/work/other.md\nwdir:/sdcard/work\n"));
+    assert(!strcmp(plumb_posted_to, "less"));
+    assert(!strcmp(plumb_posted_path, "/sdcard/work/other.md"));
+    assert(!plumb_posted_focus);
 
     /* Two writes without a fresh open extend one message. */
     assert(uxn_platform_file_open_write(0, "sys/plumb", true) == UXN_FILE_FILE);
@@ -418,8 +441,8 @@ static void test_plumb_producer(void)
     assert(uxn_platform_file_write(0, (const Uint8 *)"path: a.txt\n", 12) == 12);
     plumb_poll();
     assert(plumb_post_calls == 3);
-    assert(!strcmp(plumb_posted,
-        "to: edit\npath:/sdcard/work/a.txt\nwdir:/sdcard/work\n"));
+    assert(!strcmp(plumb_posted_to, "edit"));
+    assert(!strcmp(plumb_posted_path, "/sdcard/work/a.txt"));
 
     /* A zero-length write stages nothing; the pending message survives. */
     assert(uxn_platform_file_open_write(0, "sys/plumb", false) == UXN_FILE_FILE);
@@ -451,7 +474,8 @@ static void test_plumb_producer(void)
     assert(uxn_platform_file_write(0, (const Uint8 *)rom_abs, strlen(rom_abs)) == strlen(rom_abs));
     plumb_poll();
     assert(plumb_post_calls == 4);
-    assert(!strcmp(plumb_posted, "path:/sdcard/work/x.md\nwdir:/sdcard/work\n"));
+    assert(!strcmp(plumb_posted_path, "/sdcard/work/x.md"));
+    assert(!strcmp(plumb_posted_to, ""));
 
     /* Host content that arrived from outside passes through verbatim. */
     plumb_fake_put("/elsewhere/blob.bin", "x");
@@ -460,16 +484,119 @@ static void test_plumb_producer(void)
     assert(uxn_platform_file_write(0, (const Uint8 *)outside, strlen(outside)) == strlen(outside));
     plumb_poll();
     assert(plumb_post_calls == 5);
-    assert(!strcmp(plumb_posted, "path:/elsewhere/blob.bin\nwdir:/sdcard/work\n"));
+    assert(!strcmp(plumb_posted_path, "/elsewhere/blob.bin"));
 
-    /* A ROM-supplied wdir is replaced by the workspace root. */
+    /* A ROM-supplied wdir is replaced by the workspace root, and the
+     * body after the blank line rides as the request body. */
     assert(uxn_platform_file_open_write(0, "sys/plumb", false) == UXN_FILE_FILE);
     const char *wdir = "wdir: /fake\npath: a.md\n\nbody line\n";
     assert(uxn_platform_file_write(0, (const Uint8 *)wdir, strlen(wdir)) == strlen(wdir));
     plumb_poll();
     assert(plumb_post_calls == 6);
-    assert(!strcmp(plumb_posted,
-        "wdir:/sdcard/work\npath:/sdcard/work/a.md\n\nbody line\n"));
+    assert(!strcmp(plumb_posted_path, "/sdcard/work/a.md"));
+    assert(!strcmp(plumb_posted_wdir, "/sdcard/work"));
+    /* The body rides verbatim, including its trailing newline. */
+    assert(!strcmp(plumb_posted_body, "body line\n"));
+    uxn_platform_file_close(0);
+
+    /* A url addresses a target by scheme, and a cursor header rebuilds
+     * the position argument; cursor: 0 is a valid byte offset. */
+    assert(uxn_platform_file_open_write(0, "sys/plumb", false) == UXN_FILE_FILE);
+    const char *cursor = "url: https://example.org/\ncursor: 42\n";
+    assert(uxn_platform_file_write(0, (const Uint8 *)cursor, strlen(cursor)) == strlen(cursor));
+    plumb_poll();
+    assert(plumb_post_calls == 7);
+    assert(!strcmp(plumb_posted_url, "https://example.org/"));
+    assert(!strcmp(plumb_posted_position, "+42"));
+    assert(!plumb_posted_focus);
+
+    /* line and col rebuild one +LINE:COL position. */
+    assert(uxn_platform_file_open_write(0, "sys/plumb", false) == UXN_FILE_FILE);
+    const char *linecol = "path: x.md\nline: 12\ncol: 3\n";
+    assert(uxn_platform_file_write(0, (const Uint8 *)linecol, strlen(linecol)) == strlen(linecol));
+    plumb_poll();
+    assert(plumb_post_calls == 8);
+    assert(!strcmp(plumb_posted_path, "/sdcard/work/x.md"));
+    assert(!strcmp(plumb_posted_position, "+12:3"));
+
+    /* focus: no stays false and still posts. */
+    assert(uxn_platform_file_open_write(0, "sys/plumb", false) == UXN_FILE_FILE);
+    const char *nofocus = "focus: no\nto: edit\n";
+    assert(uxn_platform_file_write(0, (const Uint8 *)nofocus, strlen(nofocus)) == strlen(nofocus));
+    plumb_poll();
+    assert(plumb_post_calls == 9);
+    assert(!strcmp(plumb_posted_to, "edit") && !plumb_posted_focus);
+
+    /* Headers the typed ABI cannot represent are not forwarded, and do
+     * not stop the recognized ones. */
+    assert(uxn_platform_file_open_write(0, "sys/plumb", false) == UXN_FILE_FILE);
+    const char *unknown = "src: a\nid: 123\nto: edit\npage: 2\n";
+    assert(uxn_platform_file_write(0, (const Uint8 *)unknown, strlen(unknown)) == strlen(unknown));
+    plumb_poll();
+    assert(plumb_post_calls == 10);
+    assert(!strcmp(plumb_posted_to, "edit"));
+    assert(!strcmp(plumb_posted_path, "") && !strcmp(plumb_posted_position, ""));
+
+    /* Broken position shapes drop, as the host parser would. */
+    assert(uxn_platform_file_open_write(0, "sys/plumb", false) == UXN_FILE_FILE);
+    const char *broken = "to: edit\ncursor: 1\nline: 2\n";
+    assert(uxn_platform_file_write(0, (const Uint8 *)broken, strlen(broken)) == strlen(broken));
+    writes_before = plumb_post_calls;
+    plumb_poll();
+    assert(plumb_post_calls == writes_before);
+
+    /* line without col is not representable and drops. */
+    assert(uxn_platform_file_open_write(0, "sys/plumb", false) == UXN_FILE_FILE);
+    const char *line_only = "to: edit\nline: 2\n";
+    assert(uxn_platform_file_write(0, (const Uint8 *)line_only, strlen(line_only)) == strlen(line_only));
+    writes_before = plumb_post_calls;
+    plumb_poll();
+    assert(plumb_post_calls == writes_before);
+
+    /* An invalid focus value drops. */
+    assert(uxn_platform_file_open_write(0, "sys/plumb", false) == UXN_FILE_FILE);
+    const char *bad_focus = "to: edit\nfocus: maybe\n";
+    assert(uxn_platform_file_write(0, (const Uint8 *)bad_focus, strlen(bad_focus)) == strlen(bad_focus));
+    writes_before = plumb_post_calls;
+    plumb_poll();
+    assert(plumb_post_calls == writes_before);
+
+    /* A duplicate recognized key drops, as the host parser would. */
+    assert(uxn_platform_file_open_write(0, "sys/plumb", false) == UXN_FILE_FILE);
+    const char *duplicate = "to: edit\nto: less\n";
+    assert(uxn_platform_file_write(0, (const Uint8 *)duplicate, strlen(duplicate)) == strlen(duplicate));
+    writes_before = plumb_post_calls;
+    plumb_poll();
+    assert(plumb_post_calls == writes_before);
+
+    /* A control character inside a forwarded value drops. */
+    assert(uxn_platform_file_open_write(0, "sys/plumb", false) == UXN_FILE_FILE);
+    const char *control = "to: ed\tit\n";
+    assert(uxn_platform_file_write(0, (const Uint8 *)control, strlen(control)) == strlen(control));
+    writes_before = plumb_post_calls;
+    plumb_poll();
+    assert(plumb_post_calls == writes_before);
+
+    /* An oversized value drops. */
+    static char long_to[PLUMB_VALUE_MAX + 40];
+    memcpy(long_to, "to: ", 4);
+    memset(long_to + 4, 'x', sizeof(long_to) - 6);
+    long_to[sizeof(long_to) - 2] = '\n';
+    long_to[sizeof(long_to) - 1] = 0;
+    assert(uxn_platform_file_open_write(0, "sys/plumb", false) == UXN_FILE_FILE);
+    assert(uxn_platform_file_write(0, (const Uint8 *)long_to, strlen(long_to)) == strlen(long_to));
+    writes_before = plumb_post_calls;
+    plumb_poll();
+    assert(plumb_post_calls == writes_before);
+
+    /* A message without to, url or path drops at dispatch. */
+    assert(uxn_platform_file_open_write(0, "sys/plumb", false) == UXN_FILE_FILE);
+    const char *nodest = "focus: yes\n";
+    assert(uxn_platform_file_write(0, (const Uint8 *)nodest, strlen(nodest)) == strlen(nodest));
+    writes_before = plumb_post_calls;
+    plumb_poll();
+    assert(plumb_post_calls == writes_before);
+
     uxn_platform_file_close(0);
     plumb_service = NULL;
     uxn_platform_rom_open("/app.rom");
