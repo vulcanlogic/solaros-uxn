@@ -65,7 +65,9 @@ static int mount_point_stub(const char *path, char *out, size_t capacity)
 static int rom_read(const char *path, uint64_t offset, void *dest, size_t capacity,
 	size_t *length)
 {
-	if (strcmp(path, "/roms/probe.rom")) fprintf(stderr, "read_at path: [%s]\n", path); assert(!strcmp(path, "/roms/probe.rom"));
+	if (strcmp(path, "/roms/probe.rom"))
+		fprintf(stderr, "read_at path: [%s]\n", path);
+	assert(!strcmp(path, "/roms/probe.rom"));
 	*length = 0;
 	if(offset >= sizeof(probe_rom)) return SOLAR_OS_NATIVE_OK;
 	size_t available = sizeof(probe_rom) - (size_t)offset;
