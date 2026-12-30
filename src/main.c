@@ -388,10 +388,10 @@ plumb_parse(const char *src, size_t length, plumb_request_t *request)
 			break;
 		}
 		const char *line = src + line_start;
-		const char *colon = memchr(line, ':', line_length);
-		if(!colon) continue; /* not representable through the typed ABI */
-		const char *value = colon + 1;
-		size_t key_length = (size_t)(colon - line);
+		size_t key_length = 0;
+		while(key_length < line_length && line[key_length] != ':') key_length++;
+		if(key_length == line_length) continue; /* not representable through the typed ABI */
+		const char *value = line + key_length + 1U;
 		size_t value_length = line_length - key_length - 1U;
 		size_t trimmed = plumb_trim(&value, value_length);
 		if(key_length == 2 && !memcmp(line, "to", 2U)) {
