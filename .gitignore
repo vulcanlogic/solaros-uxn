@@ -4,3 +4,4 @@
 /tests/uxn_adapter_test
 /tests/uxn_plumb_target_test
 /tests/uxn_screen_size_test
+.DS_Store
