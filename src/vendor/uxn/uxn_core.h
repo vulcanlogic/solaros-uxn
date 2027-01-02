@@ -207,10 +207,6 @@ system_deo_expansion(void)
 
 /* clang-format off */
 
-static Uint8 system_dei_wst(void) { return ptr[0]; }
-static Uint8 system_dei_rst(void) { return ptr[1]; }
-static void system_deo_wst(void) { ptr[0] = dev[4]; }
-static void system_deo_rst(void) { ptr[1] = dev[5]; }
 static void system_deo_print(void) { system_print("WST", 0), system_print("RST", 1); }
 
 /* clang-format on */
@@ -1074,8 +1070,6 @@ uxn_cli_frame(void)
 @|Core -------------------------------------------------------------- */
 
 static const dei_handler dei_handlers[256] = {
-	[0x04] = system_dei_wst,
-	[0x05] = system_dei_rst,
 	[0x22] = screen_dei_width,
 	[0x24] = screen_dei_height,
 	[0x28] = screen_dei_rx,
@@ -1102,8 +1096,6 @@ static const dei_handler dei_handlers[256] = {
 
 static const deo_handler deo_handlers[256] = {
 	[0x03] = system_deo_expansion,
-	[0x04] = system_deo_wst,
-	[0x05] = system_deo_rst,
 	[0x08] = system_deo_colorize,
 	[0x09] = system_deo_colorize,
 	[0x0a] = system_deo_colorize,
